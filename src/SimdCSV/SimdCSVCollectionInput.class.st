@@ -47,6 +47,7 @@ SimdCSVCollectionInput >> advanceTo: position complete: aBoolean [
 		stalled := aBoolean.
 		^ self ].
 	first := position.
+	self growBatch.
 	limit := first + batchUnits - 1 min: end
 ]
 

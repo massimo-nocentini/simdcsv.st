@@ -1,7 +1,7 @@
 "
 I read a stream through one buffer, a `ByteArray` of a batch (a String for a stream of characters).
 
-- The buffer is as large as a file that is smaller than a batch, 4 KiB for another stream; whenever it was filled it is doubled, up to a batch.
+- The buffer is as large as a file that is smaller than the first batch, 4 KiB for another stream; whenever it was filled it is doubled, up to a batch, which itself doubles from the first batch at each read.
 - A file is read until the buffer is full or a read answers nothing. Another stream is read once at a time, 4 KiB first and twice as much each time up to a batch.
 - A socket (a stream that understands isDataAvailable: SocketStream, ZdcSocketStream) is read as it comes: what has arrived, or one unit when nothing has, and the records that are complete are there before I wait for more. A connection that is closed is the end. Other streams that wait until they have what they were asked for (a pipe as standard input, the body of an HTTP answer) give 4 KiB, or their end, before the first record.
 - The unread tail is moved to the start of the buffer only when no complete record is left in it, and is looked at again only when it has doubled: a stream that answers a byte at a time costs linear time too.
@@ -97,6 +97,7 @@ SimdCSVStreamInput >> more [
 	[ final or: [ limit - first + 1 >= goal or: [ limit = source size or: [ live and: [ limit > start and: [ self isDataAvailable not ] ] ] ] ] ]
 		whileFalse: [ self read ].
 	exhausted := false.
+	self growBatch.
 	^ true
 ]
 

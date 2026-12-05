@@ -17,7 +17,7 @@ I have the protocol of `NeoCSVReader`, so that its users need only change the na
 
 ## Sources
 
-`on:` takes a String, a ByteArray, a FileReference or a stream; `on:do:` also closes it. Bytes are UTF-8 (or `encoding: #latin1`). A collection, and a `ReadStream` on one, is read in place; a file (a FileReference, or the stream of its `readStream`) is read as bytes, which is the fast way. I read ahead by a batch (`batchBytes:`), so that the position of a stream is unspecified once I have begun. A socket is read as it comes; another stream that waits until it has what it is asked for, such as a pipe or the body of an HTTP answer, gives 4 KiB, or its end, before the first record.
+`on:` takes a String, a ByteArray, a FileReference or a stream; `on:do:` also closes it. Bytes are UTF-8 (or `encoding: #latin1`). A collection, and a `ReadStream` on one, is read in place; a file (a FileReference, or the stream of its `readStream`) is read as bytes, which is the fast way. I read ahead by a batch (`batchBytes:`, `firstBatchBytes:` for the first), so that the position of a stream is unspecified once I have begun. A socket is read as it comes; another stream that waits until it has what it is asked for, such as a pipe or the body of an HTTP answer, gives 4 KiB, or its end, before the first record.
 
 ## Fields
 
@@ -44,6 +44,20 @@ Accessors, converters and conversions run when a record is reached by `next` or 
 (`upToEnd` would lose the records before the error.)
 
 `recordNumber` is the number of the record read last, the header included. Configuration messages may come at any time, also after a first `next`; they act from the next record on, but for `encoding:`. One process may use me at a time.
+
+## Batches
+
+`nextBatch` answers an Array of the next records, at least one: those that `next` would answer one by one, as many as were built at a time (up to 4,096); nil at the end, and after `close`. An error stands where `next` would signal it: a batch ends before the record of the error, and the next `nextBatch` signals it. `skipFailed` passes that record, as `skipFailedRecord` (`canSkipFailed` is true); the accessors and converters of a record whose error ended a batch run again for the call that signals. `isClosed` tells whether `close` was sent. This is the protocol of the batch sources of lazy sequences.
+
+```smalltalk
+[ [ (batch := reader nextBatch) notNil ] whileTrue: [ batch do: [ :record | self handle: record ] ] ]
+	on: SimdCSVParseError
+	do: [ :error |
+		reader skipFailed.
+		error retry ]
+```
+
+The first batch is of `firstBatchBytes:` units (64 KiB), and each next one twice as large up to `batchBytes:` (1 MiB): a reader that is closed after its first records has indexed little of its source.
 
 ## Limits
 
@@ -148,7 +162,9 @@ Class {
 		'placeSlot',
 		'linesStart',
 		'linesStop',
-		'linesCount'
+		'linesCount',
+		'firstBatchBytes',
+		'closed'
 	],
 	#classVars : [
 		'EmptyMark'
@@ -219,10 +235,11 @@ SimdCSVReader >> initialize [
 	dialect := SimdCSVDialect comma.
 	recordClass := Array.
 	recordClassIsIndexable := true.
-	started := ended := failed := needsWork := renameDuplicates := namedColumns := planned := false.
+	started := ended := failed := needsWork := renameDuplicates := namedColumns := planned := closed := false.
 	maxRecordBytes := self class defaultMaxRecordBytes.
 	maxFields := self class defaultMaxFields.
 	batchBytes := SimdCSVBackend batchBytes.
+	firstBatchBytes := 65536.
 	indexTo := indexRecords := indexLines := lineBase := 0.
 	slot := 1.
 	rowCount := recordsDone := 0.
@@ -236,8 +253,10 @@ SimdCSVReader >> on: aSource [
 
 { #category : 'initialization' }
 SimdCSVReader >> close [
-	"Close the stream that I read; there are no more records"
+	"Close the stream that I read; there are no more records. Again, nothing"
 
+	closed ifTrue: [ ^ self ].
+	closed := true.
 	self goToEnd.
 	input
 		ifNotNil: [ input close ]
@@ -365,6 +384,24 @@ SimdCSVReader >> batchBytes: anInteger [
 	(anInteger between: 1 and: 1073741824) ifFalse: [ ^ SimdCSVArgumentError signal: 'batchBytes: is from 1 to 1073741824' ].
 	batchBytes := anInteger.
 	self limitsChanged
+]
+
+{ #category : 'configuration - limits' }
+SimdCSVReader >> batchBytes [
+	^ batchBytes
+]
+
+{ #category : 'configuration - limits' }
+SimdCSVReader >> firstBatchBytes [
+	^ firstBatchBytes
+]
+
+{ #category : 'configuration - limits' }
+SimdCSVReader >> firstBatchBytes: anInteger [
+	"The units of the first batch, 64 KiB by default; each next batch is twice as large, up to batchBytes. It acts before the first record is read"
+
+	(anInteger between: 1 and: 1073741824) ifFalse: [ ^ SimdCSVArgumentError signal: 'firstBatchBytes: is from 1 to 1073741824' ].
+	firstBatchBytes := anInteger
 ]
 
 { #category : 'configuration - records' }
@@ -779,35 +816,66 @@ SimdCSVReader >> reject: filter thenDo: aBlock [
 SimdCSVReader >> upToEnd [
 	"An Array of the records that are left"
 
-	| batches size answer start |
+	| batches batch size answer start |
 	batches := OrderedCollection new.
 	size := 0.
-	[ self hasRecord ] whileTrue: [
-		| batch |
-		batch := self nextBatch.
+	[ (batch := self nextBatch) notNil ] whileTrue: [
 		size := size + batch size.
 		batches add: batch ].
 	answer := Array new: size.
 	start := 1.
-	batches do: [ :batch |
-		answer replaceFrom: start to: start + batch size - 1 with: batch startingAt: 1.
-		start := start + batch size ].
+	batches do: [ :each |
+		answer replaceFrom: start to: start + each size - 1 with: each startingAt: 1.
+		start := start + each size ].
 	^ answer
 ]
 
-{ #category : 'private - records' }
+{ #category : 'reading' }
 SimdCSVReader >> nextBatch [
-	"An Array of the records of the rows that are built, at least one; or signal the error in the place of the next one"
+	"An Array of the next records, at least one, as next would answer them one by one; nil at the end. The error that stands in the place of the next record is signalled as next signals it, after the records before it: a batch ends before a record whose fields cannot be read, and the next call signals"
 
-	| batch |
+	| batch built |
+	self hasRecord ifFalse: [ ^ nil ].
 	rowNext > rowCount ifTrue: [ ^ { self next } ].
-	batch := rows copyFrom: rowNext to: rowCount.
-	needsWork
-		ifTrue: [ 1 to: batch size do: [ :i | batch at: i put: self next ] ]
-		ifFalse: [
+	needsWork ifFalse: [
+		batch := rows copyFrom: rowNext to: rowCount.
+		failed := false.
+		rowNext := rowCount + 1.
+		^ batch ].
+	batch := Array new: rowCount - rowNext + 1.
+	batch at: 1 put: self next.
+	built := 1.
+	[
+	[ built < batch size ] whileTrue: [
+		built := built + 1.
+		batch at: built put: self next ] ]
+		on: Error
+		do: [ :error |
+			"The record stays where it is: the next call reads it again, and signals"
 			failed := false.
-			rowNext := rowCount + 1 ].
+			^ batch first: built - 1 ].
 	^ batch
+]
+
+{ #category : 'reading' }
+SimdCSVReader >> canSkipFailed [
+	"skipFailed passes the record whose error was signalled"
+
+	^ true
+]
+
+{ #category : 'reading' }
+SimdCSVReader >> skipFailed [
+	"Pass the record whose error was signalled, as skipFailedRecord"
+
+	self skipFailedRecord
+]
+
+{ #category : 'testing' }
+SimdCSVReader >> isClosed [
+	"Was I closed?"
+
+	^ closed
 ]
 
 { #category : 'enumerating' }
@@ -1268,7 +1336,9 @@ SimdCSVReader >> start [
 	"Open the source; answer false when it is UTF-16"
 
 	| answer |
-	input ifNil: [ input := SimdCSVInput on: source encoding: dialect encoding batch: batchBytes max: maxRecordBytes ].
+	input ifNil: [
+		input := SimdCSVInput on: source encoding: dialect encoding batch: batchBytes max: maxRecordBytes.
+		input firstBatchUnits: firstBatchBytes ].
 	answer := input start: dialect encoding.
 	started := true.
 	^ answer

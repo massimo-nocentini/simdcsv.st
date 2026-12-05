@@ -3,6 +3,7 @@ I am the input of a `SimdCSVReader`: units (bytes, or characters) in the collect
 
 - `first` is always the start of a record, `limit` is the last unit that is there, `isFinal` tells that nothing comes after it.
 - `advanceTo:complete:` passes the records of an index; `needsMore` and `more` get more units when no complete record is left.
+- A batch is `batchUnits`, which begins at `firstBatchUnits:` and doubles at each window up to the batch of `batchUnits:maxUnits:`, so that the first records cost little.
 - `absolute:` makes a position in `source` a position in the data, counted from 1 at the first unit that was read.
 
 `SimdCSVCollectionInput` reads a collection where it is, `SimdCSVStreamInput` reads a stream through a buffer. `SimdCSVInput class >> on:encoding:batch:max:` chooses:
@@ -28,7 +29,8 @@ Class {
 		'batchUnits',
 		'maxUnits',
 		'stream',
-		'wide'
+		'wide',
+		'goalUnits'
 	],
 	#category : 'SimdCSV-Reading',
 	#package : 'SimdCSV',
@@ -135,7 +137,21 @@ SimdCSVInput >> batchUnits: batch maxUnits: max [
 	"A batch is read at a time, and more only for a record that is longer, up to max units. The two units more are the line end that shows that a record is complete."
 
 	maxUnits := max + 2.
-	batchUnits := batch min: maxUnits
+	goalUnits := batchUnits := batch min: maxUnits
+]
+
+{ #category : 'accessing' }
+SimdCSVInput >> firstBatchUnits: anInteger [
+	"The first batch is of anInteger units, and each next one twice as large, up to the batch"
+
+	batchUnits := anInteger min: goalUnits
+]
+
+{ #category : 'private' }
+SimdCSVInput >> growBatch [
+	"The next batch is twice as large, up to the batch"
+
+	batchUnits < goalUnits ifTrue: [ batchUnits := batchUnits * 2 min: goalUnits ]
 ]
 
 { #category : 'accessing' }
