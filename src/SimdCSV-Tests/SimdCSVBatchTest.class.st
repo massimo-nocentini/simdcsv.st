@@ -207,6 +207,23 @@ SimdCSVBatchTest >> testResumedError [
 ]
 
 { #category : 'tests' }
+SimdCSVBatchTest >> testUpToEndBuildsEachRecordOnce [
+	"upToEnd does not end its batches at an error: a conversion error that is resumed (the idiom of SimdCSVConversionError's comment) goes on with the same record, whose accessors and converters run once, as before nextBatch was public"
+
+	| lines calls reader rows |
+	lines := (1 to: 3000) collect: [ :i | i printString , ',' , (i \\ 7 = 0 ifTrue: [ 'x' ] ifFalse: [ i printString ]) ].
+	self sourcesOf: (self lines: lines) do: [ :source :name |
+		calls := 0.
+		reader := self reader: source.
+		reader addFieldConverter: [ :text | calls := calls + 1. text ]; addIntegerField.
+		rows := [ reader upToEnd ] on: SimdCSVConversionError do: [ :error | error resume: nil ].
+		self assert: rows size = 3000 description: name.
+		self assert: calls = 3000 description: name.
+		self assert: (rows count: [ :row | row second isNil ]) = (3000 // 7) description: name.
+		self assert: (rows collect: [ :row | row first ]) = ((1 to: 3000) collect: [ :i | i printString ]) asArray description: name ]
+]
+
+{ #category : 'tests' }
 SimdCSVBatchTest >> testSkipFailedWithoutAnError [
 	"skipFailed passes nothing when no error was signalled for the next record"
 

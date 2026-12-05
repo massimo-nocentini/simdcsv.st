@@ -819,7 +819,8 @@ SimdCSVReader >> upToEnd [
 	| batches batch size answer start |
 	batches := OrderedCollection new.
 	size := 0.
-	[ (batch := self nextBatch) notNil ] whileTrue: [
+	[ self hasRecord ] whileTrue: [
+		batch := self nextBatchInPlace.
 		size := size + batch size.
 		batches add: batch ].
 	answer := Array new: size.
@@ -854,6 +855,21 @@ SimdCSVReader >> nextBatch [
 			"The record stays where it is: the next call reads it again, and signals"
 			failed := false.
 			^ batch first: built - 1 ].
+	^ batch
+]
+
+{ #category : 'private - records' }
+SimdCSVReader >> nextBatchInPlace [
+	"For upToEnd: an Array of the records of the rows that are built, at least one, each built by next in its place, so that an error that is resumed (a conversion error resumed with a value) goes on with the same record, as next does; or signal the error in the place of the next one. Unlike nextBatch, the batch does not end at an error: a record is built once, and its accessors and converters run once"
+
+	| batch |
+	rowNext > rowCount ifTrue: [ ^ { self next } ].
+	batch := rows copyFrom: rowNext to: rowCount.
+	needsWork
+		ifTrue: [ 1 to: batch size do: [ :i | batch at: i put: self next ] ]
+		ifFalse: [
+			failed := false.
+			rowNext := rowCount + 1 ].
 	^ batch
 ]
 
