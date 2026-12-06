@@ -43,7 +43,7 @@ Accessors, converters and conversions run when a record is reached by `next` or 
 
 (`upToEnd` would lose the records before the error.)
 
-`recordNumber` is the number of the record read last, the header included. Configuration messages may come at any time, also after a first `next`; they act from the next record on, but for `encoding:`. One process may use me at a time.
+`recordNumber` is the number of the record read last, the header included. Configuration messages may come at any time, also after a first `next`; they act from the next record on, but for `encoding:`. So does one sent by an accessor, a converter, a block of `ifInvalid:` or the handler of an error signalled there: the record being read keeps the configuration it began with and is answered once; when an error leaves it, it is read again, with the configuration of then, by the next `next` (and passed by `skipFailedRecord`). One process may use me at a time.
 
 ## Batches
 
@@ -165,7 +165,11 @@ Class {
 		'linesCount',
 		'firstBatchBytes',
 		'closed',
-		'startSmall'
+		'startSmall',
+		'building',
+		'plannedClass',
+		'plannedEmpty',
+		'plannedInvalidBlock'
 	],
 	#classVars : [
 		'EmptyMark'
@@ -738,11 +742,15 @@ SimdCSVReader >> next [
 	record := rows at: rowNext.
 	needsWork ifTrue: [
 		| here built |
-		here := rowNext.
+		"The record kept by a change of the configuration made while it was read, which an error left: it is read again with the configuration of now"
+		planned ifFalse: [
+			self forgetRows.
+			^ self next ].
+		here := building := rowNext.
 		built := rows.
 		failed := true.
 		record := self recordFrom: record.
-		"An accessor or a converter that closed me (my rows are gone) or passed records (rowNext moved) has done what I would do"
+		"An accessor or a converter that closed me (my rows are gone) or passed records (rowNext moved) has done what I would do. One that changed my configuration has left me on this record (keepRecordBeingRead)"
 		built == rows ifFalse: [ ^ record ].
 		rowNext = here ifFalse: [
 			built at: here put: nil.
@@ -949,10 +957,21 @@ SimdCSVReader >> checkEncoding: aSymbol [
 
 { #category : 'private - configuration' }
 SimdCSVReader >> configurationChanged [
-	"The records that are built but not delivered are built again, a few first: the configuration may change before each record"
+	"The records that are built but not delivered are built again, a few first: the configuration may change before each record. A change made while a record is read acts from the next one on (keepRecordBeingRead). Answer whether it was so"
+
+	planned := false.
+	self isReadingRecord ifTrue: [
+		self keepRecordBeingRead.
+		^ true ].
+	self forgetRows.
+	^ false
+]
+
+{ #category : 'private - configuration' }
+SimdCSVReader >> forgetRows [
+	"The rows that are built but not delivered are built again, a few first"
 
 	| delivered |
-	planned := false.
 	delivered := rowNext - 1.
 	rowCount > delivered ifTrue: [
 		slot := self slotOfRow: delivered.
@@ -966,6 +985,31 @@ SimdCSVReader >> configurationChanged [
 ]
 
 { #category : 'private - configuration' }
+SimdCSVReader >> isReadingRecord [
+	"Is next reading the record at rowNext, in this process, so that the configuration changes under an accessor, a converter, a block of ifInvalid: or the handler of an error signalled there? building is the row whose record next began to read last; an error that left next left it too, so recordFrom: must still be on the stack"
+
+	| context |
+	(building notNil and: [ building = rowNext and: [ rowNext <= rowCount ] ]) ifFalse: [ ^ false ].
+	context := thisContext sender.
+	[ context notNil ] whileTrue: [
+		(context receiver == self and: [ context method selector == #recordFrom: ]) ifTrue: [ ^ true ].
+		context := context sender ].
+	^ false
+]
+
+{ #category : 'private - configuration' }
+SimdCSVReader >> keepRecordBeingRead [
+	"The configuration changes while the record at rowNext is read: it is read to its end with the plan it began with (my plan is made again by buildRows only), and answered once. The rows after it are built again. An error that leaves it leaves me on it, failed: next reads it again from its text with the new plan (planned is false), skipFailedRecord passes it"
+
+	rowCount > rowNext ifTrue: [
+		slot := self slotOfRow: rowNext.
+		rowCount := rowNext.
+		rowGoal := 16 ].
+	(firstWidthRecord notNil and: [ firstWidthRecord > (recordsDone + rowNext) ]) ifTrue: [ firstWidth := firstWidthRecord := nil ].
+	(pendingError notNil and: [ pendingError first == #build ]) ifTrue: [ pendingError := nil ]
+]
+
+{ #category : 'private - configuration' }
 SimdCSVReader >> changeConfiguration: aBlock [
 	self configurationChanged.
 	aBlock value
@@ -975,8 +1019,8 @@ SimdCSVReader >> changeConfiguration: aBlock [
 SimdCSVReader >> changeDialect: aBlock [
 	"What is indexed but not delivered is indexed again, from the start of the next record, a little first"
 
-	| start |
-	self configurationChanged.
+	| start kept |
+	kept := self configurationChanged.
 	slot <= indexTo ifTrue: [
 		start := self startOfSlot: slot.
 		lineBase := lineBase + (self linesFrom: base to: start - 1).
@@ -989,7 +1033,7 @@ SimdCSVReader >> changeDialect: aBlock [
 	indexError := linesStart := nil.
 	(pendingError notNil and: [ pendingError first ~~ #byteOrderMark ]) ifTrue: [
 		pendingError := nil.
-		failed := false ].
+		kept ifFalse: [ failed := false ] ].
 	started ifTrue: [ input advanceTo: input first complete: false ].
 	aBlock value
 ]
@@ -1548,6 +1592,7 @@ SimdCSVReader >> buildRows [
 	recordsDone := recordsDone + rowCount.
 	rowCount := 0.
 	rowNext := 1.
+	building := nil.
 	self plan.
 	self prepareRows.
 	answer := SimdCSVBackend
@@ -1628,6 +1673,10 @@ SimdCSVReader >> plan [
 		                ifTrue: [ empty ]
 		                ifFalse: [ emptyMark ].
 	alwaysWork := objectMode or: [ converters or: [ order notNil or: [ recordClass ~~ Array ] ] ].
+	"What recordFrom: reads, so that a record keeps the configuration it began with"
+	plannedClass := recordClass.
+	plannedEmpty := dialect emptyFieldValue.
+	plannedInvalidBlock := invalidBlock.
 	planned := true
 ]
 
@@ -1713,7 +1762,7 @@ SimdCSVReader >> recordFrom: row [
 
 	| values |
 	objectMode ifTrue: [ ^ self objectFrom: row ].
-	rowColumns ifNil: [ ^ recordClass withAll: row ].
+	rowColumns ifNil: [ ^ plannedClass withAll: row ].
 	values := Array new: row size.
 	1 to: row size do: [ :i |
 		| value |
@@ -1721,15 +1770,15 @@ SimdCSVReader >> recordFrom: row [
 		value == emptyMark ifTrue: [
 			value := passNil
 				         ifTrue: [ (rowColumns at: i) valueOfEmpty ]
-				         ifFalse: [ dialect emptyFieldValue ] ].
+				         ifFalse: [ plannedEmpty ] ].
 		values
 			at: (order
 					 ifNil: [ i ]
 					 ifNotNil: [ order at: i ])
 			put: value ].
-	^ recordClass == Array
+	^ plannedClass == Array
 		  ifTrue: [ values ]
-		  ifFalse: [ recordClass withAll: values ]
+		  ifFalse: [ plannedClass withAll: values ]
 ]
 
 { #category : 'private - records' }
@@ -1737,7 +1786,7 @@ SimdCSVReader >> objectFrom: row [
 	"An instance of recordClass that was given the values of its fields, but for the empty ones"
 
 	| record |
-	record := recordClass new.
+	record := plannedClass new.
 	1 to: row size do: [ :i |
 		| value |
 		value := self valueOf: (row at: i) at: i.
@@ -1770,7 +1819,7 @@ SimdCSVReader >> valueOfInvalid: text in: aColumn [
 	"The value of the block of ifInvalid:, or the one that the handler of the error resumes with"
 
 	| block error recordSlot start |
-	block := aColumn invalidBlock ifNil: [ invalidBlock ].
+	block := aColumn invalidBlock ifNil: [ plannedInvalidBlock ].
 	block ifNotNil: [ ^ block cull: text cull: self recordNumber + 1 cull: aColumn position ].
 	recordSlot := self slotOfRow: rowNext - 1.
 	start := self skipBlanksFrom: (self startOfSlot: recordSlot) to: indexLimit.
