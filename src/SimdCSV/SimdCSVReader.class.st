@@ -883,15 +883,21 @@ SimdCSVReader >> nextBatch [
 SimdCSVReader >> nextBatchInPlace [
 	"For upToEnd: an Array of the records of the rows that are built, at least one, each built by next in its place, so that an error that is resumed (a conversion error resumed with a value) goes on with the same record, as next does; or signal the error in the place of the next one. Unlike nextBatch, the batch does not end at an error: a record is built once, and its accessors and converters run once"
 
-	| batch |
+	| batch built |
 	rowNext > rowCount ifTrue: [ ^ { self next } ].
 	batch := rows copyFrom: rowNext to: rowCount.
-	needsWork
-		ifTrue: [ 1 to: batch size do: [ :i | batch at: i put: self next ] ]
-		ifFalse: [
-			failed := false.
-			rowNext := rowCount + 1 ].
-	^ batch
+	needsWork ifFalse: [
+		failed := false.
+		rowNext := rowCount + 1.
+		^ batch ].
+	built := 0.
+	"The batch also ends where an accessor or a converter closed me or passed records, as in nextBatch"
+	[ built < batch size and: [ rowNext <= rowCount ] ] whileTrue: [
+		built := built + 1.
+		batch at: built put: self next ].
+	^ built = batch size
+		  ifTrue: [ batch ]
+		  ifFalse: [ batch first: built ]
 ]
 
 { #category : 'reading' }

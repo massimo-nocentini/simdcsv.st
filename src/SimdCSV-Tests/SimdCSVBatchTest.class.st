@@ -341,9 +341,9 @@ SimdCSVBatchTest >> byBatchOnly [
 
 { #category : 'tests' }
 SimdCSVBatchTest >> testConverterThatClosesOrPasses [
-	"An accessor or a converter that closes the reader, or passes records (skip, skipFailedRecord), does not lose or repeat records, nor leave a nil in a batch"
+	"An accessor or a converter that closes the reader, or passes records (skip, skipFailedRecord), does not lose or repeat records, nor leave a nil in a batch, read by next, nextBatch or upToEnd"
 
-	| text make byNext byBatch |
+	| text make byNext byBatch byUpToEnd |
 	text := self lines: ((1 to: 10) collect: [ :i | i printString , ',v' , i printString ]).
 	make := [ :action |
 	        | reader |
@@ -356,8 +356,9 @@ SimdCSVBatchTest >> testConverterThatClosesOrPasses [
 	        reader ].
 	byNext := [ :reader | Array streamContents: [ :out | | record | [ (record := reader next) notNil ] whileTrue: [ out nextPut: record ] ] ].
 	byBatch := [ :reader | Array streamContents: [ :out | | batch | [ (batch := reader nextBatch) notNil ] whileTrue: [ self deny: (batch includes: nil). out nextPutAll: batch ] ] ].
+	byUpToEnd := [ :reader | reader upToEnd ].
 	"close at record 3: the records up to it, then the end"
-	{ byNext. byBatch } do: [ :read |
+	{ byNext. byBatch. byUpToEnd } do: [ :read |
 		| reader |
 		reader := make value: [ :r | r close ].
 		self assert: (read value: reader) equals: ((1 to: 3) collect: [ :i | { i. 'v' , i printString } ]).
@@ -365,10 +366,10 @@ SimdCSVBatchTest >> testConverterThatClosesOrPasses [
 		self assert: reader next equals: nil.
 		self assert: reader nextBatch equals: nil ].
 	"skip at record 3 passes the record being read, which is answered: every record once, in order"
-	{ byNext. byBatch } do: [ :read |
+	{ byNext. byBatch. byUpToEnd } do: [ :read |
 		self assert: (read value: (make value: [ :r | r skip ])) equals: ((1 to: 10) collect: [ :i | { i. 'v' , i printString } ]) ].
 	"skip: 2 at record 3 passes it and record 4"
-	{ byNext. byBatch } do: [ :read |
+	{ byNext. byBatch. byUpToEnd } do: [ :read |
 		self
 			assert: (read value: (make value: [ :r | r skip: 2 ]))
 			equals: (#( 1 2 3 5 6 7 8 9 10 ) collect: [ :i | { i. 'v' , i printString } ]) ]
