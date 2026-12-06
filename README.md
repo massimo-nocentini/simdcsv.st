@@ -209,7 +209,7 @@ reader nextBatch
 "=> #(#(4))"
 ```
 
-A reader begins with a batch of `firstBatchBytes:` units (64 KiB), twice as large at each batch up to `batchBytes:` (1 MiB): the first 1,000 records of 25 MB of bytes are read in 0.65 ms instead of 0.89 ms on the JIT, of a file in 0.70 ms instead of 1.25 ms, and reading all of them costs the same.
+A reader whose first read is `nextBatch` (the way lazy sequences read) begins with a batch of `firstBatchBytes` units (64 KiB), twice as large at each batch up to `batchBytes:` (1 MiB): the first 1,000 records of 25 MB of bytes are read in 0.65 ms instead of 0.89 ms on the JIT, of a file in 0.70 ms instead of 1.25 ms, and reading all of them costs the same. `startSmall` (or `firstBatchBytes:`) before the first record does the same for a reader that reads a header first. A reader first read otherwise (`next`, `do:`, `upToEnd`, a header) reads batches of `batchBytes:` from the start: starting small made eager reads of files of 256 KiB to 1 MiB 2-6 % slower.
 
 ## From NeoCSV
 

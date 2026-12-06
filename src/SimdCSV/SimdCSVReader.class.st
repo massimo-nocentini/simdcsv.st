@@ -57,7 +57,7 @@ Accessors, converters and conversions run when a record is reached by `next` or 
 		error retry ]
 ```
 
-The first batch is of `firstBatchBytes:` units (64 KiB), and each next one twice as large up to `batchBytes:` (1 MiB): a reader that is closed after its first records has indexed little of its source.
+A reader whose first read is `nextBatch` (or that was sent `startSmall` or `firstBatchBytes:` before its first record) begins with a batch of `firstBatchBytes` units (64 KiB), and each next one twice as large up to `batchBytes:` (1 MiB): a lazy sequence that stops after the first records has indexed little of its source. A reader first read otherwise (`next`, `atEnd`, `do:`, `upToEnd`, a header) reads batches of `batchBytes:` from the start: starting small costs an eager read of a file of 256 KiB to 1 MiB 2-6 %.
 
 ## Limits
 
@@ -164,7 +164,8 @@ Class {
 		'linesStop',
 		'linesCount',
 		'firstBatchBytes',
-		'closed'
+		'closed',
+		'startSmall'
 	],
 	#classVars : [
 		'EmptyMark'
@@ -235,7 +236,7 @@ SimdCSVReader >> initialize [
 	dialect := SimdCSVDialect comma.
 	recordClass := Array.
 	recordClassIsIndexable := true.
-	started := ended := failed := needsWork := renameDuplicates := namedColumns := planned := closed := false.
+	started := ended := failed := needsWork := renameDuplicates := namedColumns := planned := closed := startSmall := false.
 	maxRecordBytes := self class defaultMaxRecordBytes.
 	maxFields := self class defaultMaxFields.
 	batchBytes := SimdCSVBackend batchBytes.
@@ -381,7 +382,7 @@ SimdCSVReader >> maxFields: anInteger [
 SimdCSVReader >> batchBytes: anInteger [
 	"The units that are read and indexed at a time, 1 MiB by default"
 
-	(anInteger between: 1 and: 1073741824) ifFalse: [ ^ SimdCSVArgumentError signal: 'batchBytes: is from 1 to 1073741824' ].
+	(anInteger isInteger and: [ anInteger between: 1 and: 1073741824 ]) ifFalse: [ ^ SimdCSVArgumentError signal: 'batchBytes: is an integer from 1 to 1073741824' ].
 	batchBytes := anInteger.
 	self limitsChanged
 ]
@@ -398,10 +399,18 @@ SimdCSVReader >> firstBatchBytes [
 
 { #category : 'configuration - limits' }
 SimdCSVReader >> firstBatchBytes: anInteger [
-	"The units of the first batch, 64 KiB by default; each next batch is twice as large, up to batchBytes. It acts before the first record is read"
+	"The units of the first batch, 64 KiB by default, whatever reads first (as startSmall); each next batch is twice as large, up to batchBytes. It acts before the first record is read"
 
-	(anInteger between: 1 and: 1073741824) ifFalse: [ ^ SimdCSVArgumentError signal: 'firstBatchBytes: is from 1 to 1073741824' ].
-	firstBatchBytes := anInteger
+	(anInteger isInteger and: [ anInteger between: 1 and: 1073741824 ]) ifFalse: [ ^ SimdCSVArgumentError signal: 'firstBatchBytes: is an integer from 1 to 1073741824' ].
+	firstBatchBytes := anInteger.
+	startSmall := true
+]
+
+{ #category : 'configuration - limits' }
+SimdCSVReader >> startSmall [
+	"Begin with a batch of firstBatchBytes, twice as large at each batch up to batchBytes, whatever reads first: for a reader that will be read by nextBatch after a header. A first nextBatch starts small by itself; a reader first read otherwise (next, atEnd, do:, upToEnd, a header) reads batches of batchBytes from the start. It acts before the first record is read"
+
+	startSmall := true
 ]
 
 { #category : 'configuration - records' }
@@ -728,8 +737,16 @@ SimdCSVReader >> next [
 	rowNext > rowCount ifTrue: [ ^ self signalPending ].
 	record := rows at: rowNext.
 	needsWork ifTrue: [
+		| here built |
+		here := rowNext.
+		built := rows.
 		failed := true.
-		record := self recordFrom: record ].
+		record := self recordFrom: record.
+		"An accessor or a converter that closed me (my rows are gone) or passed records (rowNext moved) has done what I would do"
+		built == rows ifFalse: [ ^ record ].
+		rowNext = here ifFalse: [
+			built at: here put: nil.
+			^ record ] ].
 	failed := false.
 	rows at: rowNext put: nil.
 	rowNext := rowNext + 1.
@@ -836,6 +853,7 @@ SimdCSVReader >> nextBatch [
 	"An Array of the next records, at least one, as next would answer them one by one; nil at the end. The error that stands in the place of the next record is signalled as next signals it, after the records before it: a batch ends before a record whose fields cannot be read, and the next call signals"
 
 	| batch built |
+	started ifFalse: [ startSmall := true ].
 	self hasRecord ifFalse: [ ^ nil ].
 	rowNext > rowCount ifTrue: [ ^ { self next } ].
 	needsWork ifFalse: [
@@ -846,8 +864,9 @@ SimdCSVReader >> nextBatch [
 	batch := Array new: rowCount - rowNext + 1.
 	batch at: 1 put: self next.
 	built := 1.
+	"The batch also ends where an accessor or a converter closed me or passed records"
 	[
-	[ built < batch size ] whileTrue: [
+	[ built < batch size and: [ rowNext <= rowCount ] ] whileTrue: [
 		built := built + 1.
 		batch at: built put: self next ] ]
 		on: Error
@@ -855,7 +874,9 @@ SimdCSVReader >> nextBatch [
 			"The record stays where it is: the next call reads it again, and signals"
 			failed := false.
 			^ batch first: built - 1 ].
-	^ batch
+	^ built = batch size
+		  ifTrue: [ batch ]
+		  ifFalse: [ batch first: built ]
 ]
 
 { #category : 'private - records' }
@@ -1354,7 +1375,7 @@ SimdCSVReader >> start [
 	| answer |
 	input ifNil: [
 		input := SimdCSVInput on: source encoding: dialect encoding batch: batchBytes max: maxRecordBytes.
-		input firstBatchUnits: firstBatchBytes ].
+		startSmall ifTrue: [ input firstBatchUnits: firstBatchBytes ] ].
 	answer := input start: dialect encoding.
 	started := true.
 	^ answer

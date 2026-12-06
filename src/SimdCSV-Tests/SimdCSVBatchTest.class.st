@@ -248,13 +248,19 @@ SimdCSVBatchTest >> testFirstBatchBytes [
 	self assert: reader batchBytes equals: 1048576.
 	self assert: [ reader firstBatchBytes: 0 ] signals: SimdCSVArgumentError.
 	self assert: [ reader firstBatchBytes: 1073741825 ] signals: SimdCSVArgumentError.
+	self assert: [ reader firstBatchBytes: 1.5 ] signals: SimdCSVArgumentError.
+	self assert: [ reader firstBatchBytes: 65536.0 ] signals: SimdCSVArgumentError.
+	self assert: [ reader batchBytes: 1.5 ] signals: SimdCSVArgumentError.
+	self assert: [ reader batchBytes: 4096 / 3 ] signals: SimdCSVArgumentError.
+	self assert: reader firstBatchBytes equals: 65536.
+	self assert: reader batchBytes equals: 1048576.
 	text := (self lines: ((1 to: 20000) collect: [ :i | (10000000 + i) printString , ',abcdefgh' ])) asByteArray.
-	"The first records index the first batch only, and nothing more is read"
+	"A first nextBatch indexes the first batch only, and nothing more is read"
 	self twoSourcesOf: text do: [ :source :other :name |
 		counting := SimdCSVTestCountingBackend on: self backendObject.
 		SimdCSVBackend testHook: #backend value: counting.
 		reader := self reader: source.
-		self assert: (reader next; next) equals: #( '10000002' 'abcdefgh' ).
+		self assert: reader nextBatch first equals: #( '10000001' 'abcdefgh' ).
 		self assert: counting units <= 65536 description: [ name , ': ' , counting units printString ].
 		reader close.
 		counting := SimdCSVTestCountingBackend on: self backendObject.
@@ -276,6 +282,96 @@ SimdCSVBatchTest >> testFirstBatchBytes [
 	reader firstBatchBytes: 1048576.
 	reader next.
 	self assert: counting units equals: text size
+]
+
+{ #category : 'tests' }
+SimdCSVBatchTest >> testEagerReadsStartInFullBatches [
+	"A reader first read by next, atEnd, do:, upToEnd, a header or countRecords reads batches of batchBytes from the start, as before firstBatchBytes existed (starting small made eager reads of 256 KiB to 1 MiB files 2-6 % slower); a first nextBatch, startSmall or firstBatchBytes: begin with firstBatchBytes"
+
+	| text file sources run full reads |
+	text := (self lines: ((1 to: 20000) collect: [ :i | (10000000 + i) printString , ',abcdefgh' ])) asByteArray.
+	file := FileSystem memory / 'eager.csv'.
+	file binaryWriteStreamDo: [ :stream | stream nextPutAll: text ].
+	sources := { 'ByteArray' -> text. 'FileReference' -> file }.
+	"the index calls and the units indexed of a read, after a configuration"
+	run := [ :source :configure :read |
+	       | counting reader |
+	       counting := SimdCSVTestCountingBackend on: self backendObject.
+	       SimdCSVBackend testHook: #backend value: counting.
+	       reader := self reader: source.
+	       configure value: reader.
+	       read value: reader.
+	       reader close.
+	       { counting indexCalls. counting units } ].
+	full := [ :reader | reader firstBatchBytes: reader batchBytes ].
+	reads := {
+		         ('next' -> [ :reader | reader next; next ]).
+		         ('atEnd' -> [ :reader | reader atEnd ]).
+		         ('do:' -> [ :reader | reader do: [ :each | ] ]).
+		         ('upToEnd' -> [ :reader | reader upToEnd ]).
+		         ('skipHeader, upToEnd' -> [ :reader | reader skipHeader; upToEnd ]).
+		         ('readHeader, next' -> [ :reader | reader readHeader; next ]).
+		         ('typed upToEnd' -> [ :reader | reader addIntegerField; addField; upToEnd ]).
+		         ('countRecords' -> [ :reader | reader countRecords ]).
+		         ('next, nextBatch' -> [ :reader | reader next; nextBatch ]) }.
+	sources do: [ :source |
+		reads do: [ :read |
+			| answer |
+			answer := run value: source value value: [ :reader | ] value: read value.
+			self
+				assert: answer = (run value: source value value: full value: read value)
+				description: [ source key , ', ' , read key , ': ' , answer printString ].
+			self assert: answer first <= 2 description: [ source key , ', ' , read key , ': ' , answer printString ] ].
+		"a first nextBatch, startSmall before a header, or firstBatchBytes:, start small"
+		#( #( #yourself #nextBatch ) #( #startSmall #skipHeader #next ) #( #startSmall #nextBatch ) #( #firstBatchBytes: #next ) ) do: [ :steps |
+			| answer |
+			answer := run
+				          value: source value
+				          value: [ :reader | steps first = #firstBatchBytes: ifTrue: [ reader firstBatchBytes: 65536 ] ifFalse: [ reader perform: steps first ] ]
+				          value: [ :reader | steps allButFirst do: [ :selector | reader perform: selector ] ].
+			self assert: answer second <= 65536 description: [ source key , ', ' , steps printString , ': ' , answer printString ] ].
+		"read to the end, a first nextBatch grows its batches: more index calls than in full batches"
+		self assert: (run value: source value value: [ :reader | ] value: self byBatchOnly) first > (run value: source value value: full value: self byBatchOnly) first ]
+]
+
+{ #category : 'helpers' }
+SimdCSVBatchTest >> byBatchOnly [
+	^ [ :reader | [ reader nextBatch notNil ] whileTrue ]
+]
+
+{ #category : 'tests' }
+SimdCSVBatchTest >> testConverterThatClosesOrPasses [
+	"An accessor or a converter that closes the reader, or passes records (skip, skipFailedRecord), does not lose or repeat records, nor leave a nil in a batch"
+
+	| text make byNext byBatch |
+	text := self lines: ((1 to: 10) collect: [ :i | i printString , ',v' , i printString ]).
+	make := [ :action |
+	        | reader |
+	        reader := self reader: text.
+	        reader
+		        addFieldConverter: [ :field |
+			        field = '3' ifTrue: [ action value: reader ].
+			        field asNumber ];
+		        addField.
+	        reader ].
+	byNext := [ :reader | Array streamContents: [ :out | | record | [ (record := reader next) notNil ] whileTrue: [ out nextPut: record ] ] ].
+	byBatch := [ :reader | Array streamContents: [ :out | | batch | [ (batch := reader nextBatch) notNil ] whileTrue: [ self deny: (batch includes: nil). out nextPutAll: batch ] ] ].
+	"close at record 3: the records up to it, then the end"
+	{ byNext. byBatch } do: [ :read |
+		| reader |
+		reader := make value: [ :r | r close ].
+		self assert: (read value: reader) equals: ((1 to: 3) collect: [ :i | { i. 'v' , i printString } ]).
+		self assert: reader isClosed.
+		self assert: reader next equals: nil.
+		self assert: reader nextBatch equals: nil ].
+	"skip at record 3 passes the record being read, which is answered: every record once, in order"
+	{ byNext. byBatch } do: [ :read |
+		self assert: (read value: (make value: [ :r | r skip ])) equals: ((1 to: 10) collect: [ :i | { i. 'v' , i printString } ]) ].
+	"skip: 2 at record 3 passes it and record 4"
+	{ byNext. byBatch } do: [ :read |
+		self
+			assert: (read value: (make value: [ :r | r skip: 2 ]))
+			equals: (#( 1 2 3 5 6 7 8 9 10 ) collect: [ :i | { i. 'v' , i printString } ]) ]
 ]
 
 { #category : 'tests' }
