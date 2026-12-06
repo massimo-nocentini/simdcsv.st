@@ -43,11 +43,11 @@ Accessors, converters and conversions run when a record is reached by `next` or 
 
 (`upToEnd` would lose the records before the error.)
 
-`recordNumber` is the number of the record read last, the header included. Configuration messages may come at any time, also after a first `next`; they act from the next record on, but for `encoding:`. So does one sent by an accessor, a converter, a block of `ifInvalid:` or the handler of an error signalled there: the record being read keeps the configuration it began with and is answered once; when an error leaves it, it is read again, with the configuration of then, by the next `next` (and passed by `skipFailedRecord`). One process may use me at a time.
+`recordNumber` is the number of the record read last, the header included. Configuration messages may come at any time, also after a first `next`; they act from the next record on, but for `encoding:`. So does one sent by an accessor, a converter, a block of `ifInvalid:` or the handler of an error signalled there: the record being read keeps the configuration and the dialect it began with (so do the places of its errors) and is answered once; when an error leaves it, it is read again from its text, with the configuration of then, by the next `next` (and passed by `skipFailedRecord`): a handler may fix the configuration and retry. One process may use me at a time: a configuration message sent while a record is read comes from the process that reads it (its accessors, converters, blocks and handlers); one sent meanwhile from another process is not supported.
 
 ## Batches
 
-`nextBatch` answers an Array of the next records, at least one: those that `next` would answer one by one, as many as were built at a time (up to 4,096); nil at the end, and after `close`. An error stands where `next` would signal it: a batch ends before the record of the error, and the next `nextBatch` signals it. `skipFailed` passes that record, as `skipFailedRecord` (`canSkipFailed` is true); the accessors and converters of a record whose error ended a batch run again for the call that signals. `isClosed` tells whether `close` was sent. This is the protocol of the batch sources of lazy sequences.
+`nextBatch` answers an Array of the next records, at least one: those that `next` would answer one by one, as many as were built at a time (up to 4,096); nil at the end, and after `close`. An error stands where `next` would signal it: a batch ends before the record of the error, and the next `nextBatch` signals it. `skipFailed` passes that record, as `skipFailedRecord` (`canSkipFailed` is true); the accessors and converters of a record whose error ended a batch run again for the call that signals, and that record is read again as it began, also when one of them changed the configuration before the error. `isClosed` tells whether `close` was sent. This is the protocol of the batch sources of lazy sequences.
 
 ```smalltalk
 [ [ (batch := reader nextBatch) notNil ] whileTrue: [ batch do: [ :record | self handle: record ] ] ]
@@ -169,7 +169,9 @@ Class {
 		'building',
 		'plannedClass',
 		'plannedEmpty',
-		'plannedInvalidBlock'
+		'plannedInvalidBlock',
+		'keptDialect',
+		'readKeptAgain'
 	],
 	#classVars : [
 		'EmptyMark'
@@ -240,7 +242,7 @@ SimdCSVReader >> initialize [
 	dialect := SimdCSVDialect comma.
 	recordClass := Array.
 	recordClassIsIndexable := true.
-	started := ended := failed := needsWork := renameDuplicates := namedColumns := planned := closed := startSmall := false.
+	started := ended := failed := needsWork := renameDuplicates := namedColumns := planned := closed := startSmall := readKeptAgain := false.
 	maxRecordBytes := self class defaultMaxRecordBytes.
 	maxFields := self class defaultMaxFields.
 	batchBytes := SimdCSVBackend batchBytes.
@@ -260,7 +262,10 @@ SimdCSVReader >> on: aSource [
 SimdCSVReader >> close [
 	"Close the stream that I read; there are no more records. Again, nothing"
 
-	closed ifTrue: [ ^ self ].
+	closed ifTrue: [
+		"the plan of a record that an error left after a converter closed me"
+		self isInRecordFrom ifFalse: [ self forgetPlan ].
+		^ self ].
 	closed := true.
 	self goToEnd.
 	input
@@ -726,6 +731,7 @@ SimdCSVReader >> atEnd [
 	"Is there no record left, nor an error in the place of one?"
 
 	rowNext <= rowCount ifTrue: [ ^ false ].
+	keptDialect ifNotNil: [ self indexAgain ].
 	[ slot > indexTo ] whileTrue: [
 		pendingError ifNotNil: [ ^ false ].
 		self indexMore ifFalse: [ ^ true ] ].
@@ -742,16 +748,20 @@ SimdCSVReader >> next [
 	record := rows at: rowNext.
 	needsWork ifTrue: [
 		| here built |
-		"The record kept by a change of the configuration made while it was read, which an error left: it is read again with the configuration of now"
+		"The record kept by a change of the configuration made while it was read, which an error left: it is read again with the configuration of now; or, when nextBatch caught that error, as it began, so that the error is signalled as next signals it"
 		planned ifFalse: [
-			self forgetRows.
-			^ self next ].
+			readKeptAgain ifFalse: [
+				self forgetRows.
+				^ self next ].
+			readKeptAgain := false ].
 		here := building := rowNext.
 		built := rows.
 		failed := true.
 		record := self recordFrom: record.
-		"An accessor or a converter that closed me (my rows are gone) or passed records (rowNext moved) has done what I would do. One that changed my configuration has left me on this record (keepRecordBeingRead)"
-		built == rows ifFalse: [ ^ record ].
+		"An accessor or a converter that closed me or passed my rows (they are gone: forgetRows, passIndexedRecord) or passed records (rowNext moved) has done what I would do. One that changed my configuration has left me on this record (keepRecordBeingRead)"
+		built == rows ifFalse: [
+			ended ifTrue: [ self forgetPlan ].
+			^ record ].
 		rowNext = here ifFalse: [
 			built at: here put: nil.
 			^ record ] ].
@@ -879,8 +889,9 @@ SimdCSVReader >> nextBatch [
 		batch at: built put: self next ] ]
 		on: Error
 		do: [ :error |
-			"The record stays where it is: the next call reads it again, and signals"
+			"The record stays where it is: the next call reads it again, and signals. A record that changed my configuration while it was read is read again as it began (with the plan it was built with), for the error to come again"
 			failed := false.
+			(planned not and: [ building = rowNext and: [ rowNext <= rowCount ] ]) ifTrue: [ readKeptAgain := true ].
 			^ batch first: built - 1 ].
 	^ built = batch size
 		  ifTrue: [ batch ]
@@ -935,6 +946,7 @@ SimdCSVReader >> countRecords [
 
 	| answer before |
 	self changeDialect: [ ].
+	keptDialect ifNotNil: [ self indexAgain ].
 	before := recordsDone.
 	[ self findUnits ] whileTrue: [
 		pendingError ifNotNil: [ ^ self signalPending ].
@@ -981,15 +993,27 @@ SimdCSVReader >> forgetRows [
 	rowNext := 1.
 	(firstWidthRecord notNil and: [ firstWidthRecord > recordsDone ]) ifTrue: [ firstWidth := firstWidthRecord := nil ].
 	(pendingError notNil and: [ pendingError first == #build ]) ifTrue: [ pendingError := nil ].
-	pendingError ifNil: [ failed := false ]
+	pendingError ifNil: [ failed := false ].
+	readKeptAgain := false.
+	"a record being read sees that its rows are gone (next), also when rowNext is back at its row"
+	building ifNotNil: [ rows := nil ].
+	"A record kept with the index of a dialect that changed while it was read: what is left is indexed again from its start"
+	keptDialect ifNotNil: [ self indexAgain ]
 ]
 
 { #category : 'private - configuration' }
 SimdCSVReader >> isReadingRecord [
 	"Is next reading the record at rowNext, in this process, so that the configuration changes under an accessor, a converter, a block of ifInvalid: or the handler of an error signalled there? building is the row whose record next began to read last; an error that left next left it too, so recordFrom: must still be on the stack"
 
-	| context |
 	(building notNil and: [ building = rowNext and: [ rowNext <= rowCount ] ]) ifFalse: [ ^ false ].
+	^ self isInRecordFrom
+]
+
+{ #category : 'private - configuration' }
+SimdCSVReader >> isInRecordFrom [
+	"Is my recordFrom: on the stack of this process?"
+
+	| context |
 	context := thisContext sender.
 	[ context notNil ] whileTrue: [
 		(context receiver == self and: [ context method selector == #recordFrom: ]) ifTrue: [ ^ true ].
@@ -999,7 +1023,7 @@ SimdCSVReader >> isReadingRecord [
 
 { #category : 'private - configuration' }
 SimdCSVReader >> keepRecordBeingRead [
-	"The configuration changes while the record at rowNext is read: it is read to its end with the plan it began with (my plan is made again by buildRows only), and answered once. The rows after it are built again. An error that leaves it leaves me on it, failed: next reads it again from its text with the new plan (planned is false), skipFailedRecord passes it"
+	"The configuration changes while the record at rowNext is read: it is read to its end with the plan it began with (my plan is made again by buildRows only), and answered once. The rows after it are built again. An error that leaves it leaves me on it, failed: next reads it again from its text with the new plan (planned is false), skipFailedRecord passes it. A change of the dialect keeps the index too, and the dialect it was made with (keptDialect): what follows the record, or the record itself when it is read again, is indexed again when it is reached"
 
 	rowCount > rowNext ifTrue: [
 		slot := self slotOfRow: rowNext.
@@ -1017,10 +1041,19 @@ SimdCSVReader >> changeConfiguration: aBlock [
 
 { #category : 'private - configuration' }
 SimdCSVReader >> changeDialect: aBlock [
-	"What is indexed but not delivered is indexed again, from the start of the next record, a little first"
+	"What is indexed but not delivered is indexed again, from the start of the next record, a little first. A record being read keeps the index it is read from, so that it is not lost and the places of its errors are right: the rest is indexed again when the record is left (keptDialect)"
 
-	| start kept |
-	kept := self configurationChanged.
+	self configurationChanged
+		ifTrue: [ keptDialect ifNil: [ keptDialect := dialect copy ] ]
+		ifFalse: [ self indexAgain ].
+	aBlock value
+]
+
+{ #category : 'private - configuration' }
+SimdCSVReader >> indexAgain [
+	"What is indexed but not delivered is indexed again with the dialect of now, from slot, a little first"
+
+	| start |
 	slot <= indexTo ifTrue: [
 		start := self startOfSlot: slot.
 		lineBase := lineBase + (self linesFrom: base to: start - 1).
@@ -1033,9 +1066,16 @@ SimdCSVReader >> changeDialect: aBlock [
 	indexError := linesStart := nil.
 	(pendingError notNil and: [ pendingError first ~~ #byteOrderMark ]) ifTrue: [
 		pendingError := nil.
-		kept ifFalse: [ failed := false ] ].
-	started ifTrue: [ input advanceTo: input first complete: false ].
-	aBlock value
+		failed := false ].
+	keptDialect := nil.
+	started ifTrue: [ input advanceTo: input first complete: false ]
+]
+
+{ #category : 'private - positions' }
+SimdCSVReader >> indexDialect [
+	"The dialect that the index was made with"
+
+	^ keptDialect ifNil: [ dialect ]
 ]
 
 { #category : 'private - configuration' }
@@ -1266,6 +1306,7 @@ SimdCSVReader >> peekStrings [
 SimdCSVReader >> hasIndexedRecord [
 	"Is there a next record? No row is built"
 
+	keptDialect ifNotNil: [ self indexAgain ].
 	[ slot > indexTo ] whileTrue: [
 		pendingError ifNotNil: [ ^ self signalPending ].
 		self indexMore ifFalse: [ ^ false ] ].
@@ -1278,7 +1319,7 @@ SimdCSVReader >> lastSlotFrom: aSlot [
 
 	| units separator last |
 	units := input source.
-	separator := dialect separator asInteger.
+	separator := self indexDialect separator asInteger.
 	last := aSlot.
 	[
 	| position |
@@ -1329,7 +1370,7 @@ SimdCSVReader >> positionAfterEnd: position [
 { #category : 'private - positions' }
 SimdCSVReader >> isCRLFAt: position [
 	| units |
-	dialect lineEnd == #lf ifTrue: [ ^ false ].
+	self indexDialect lineEnd == #lf ifTrue: [ ^ false ].
 	units := input source.
 	^ position < indexLimit and: [ (units basicAt: position) = 13 and: [ (units basicAt: position + 1) = 10 ] ]
 ]
@@ -1338,14 +1379,15 @@ SimdCSVReader >> isCRLFAt: position [
 SimdCSVReader >> skipBlanksFrom: position to: limit [
 	"The start of the record at or after position"
 
-	| units start unit |
-	dialect skipEmptyLines ifFalse: [ ^ position ].
+	| units start unit lf |
+	self indexDialect skipEmptyLines ifFalse: [ ^ position ].
 	units := input source.
 	start := position.
+	lf := self indexDialect lineEnd == #lf.
 	[
 	start <= limit and: [
 		unit := units basicAt: start.
-		unit = 10 or: [ unit = 13 and: [ dialect lineEnd ~~ #lf ] ] ] ] whileTrue: [ start := start + 1 ].
+		unit = 10 or: [ unit = 13 and: [ lf not ] ] ] ] whileTrue: [ start := start + 1 ].
 	^ start
 ]
 
@@ -1353,8 +1395,9 @@ SimdCSVReader >> skipBlanksFrom: position to: limit [
 SimdCSVReader >> linesFrom: start to: stop [
 	"The number of line ends from start to stop, where a record or a blank line ends, CRLF being one. I go on from the one I was asked last"
 
-	| units count from |
+	| units count from lf |
 	units := input source.
+	lf := self indexDialect lineEnd == #lf.
 	count := 0.
 	from := start.
 	(linesStart = start and: [ linesStop <= stop ]) ifTrue: [
@@ -1363,7 +1406,7 @@ SimdCSVReader >> linesFrom: start to: stop [
 	from to: stop do: [ :position |
 		| unit |
 		unit := units basicAt: position.
-		(unit = 10 or: [ unit = 13 and: [ dialect lineEnd ~~ #lf and: [ position = stop or: [ (units basicAt: position + 1) ~= 10 ] ] ] ]) ifTrue: [ count := count + 1 ] ].
+		(unit = 10 or: [ unit = 13 and: [ lf not and: [ position = stop or: [ (units basicAt: position + 1) ~= 10 ] ] ] ]) ifTrue: [ count := count + 1 ] ].
 	linesStart := start.
 	linesStop := stop.
 	linesCount := count.
@@ -1551,19 +1594,23 @@ SimdCSVReader >> passQuoteError [
 
 { #category : 'private - indexing' }
 SimdCSVReader >> passIndexedRecord [
-	"Pass the record at slot, whose rows are not built"
+	"Pass the record at slot, whose rows are not built; the rows that are built are passed too (the one being read, when a header is read by its converter)"
 
 	slot := (self lastSlotFrom: slot) + 1.
 	pendingError := nil.
-	recordsDone := recordsDone + rowNext.
+	recordsDone := recordsDone + rowCount + 1.
 	rowCount := 0.
-	rowNext := 1
+	rowNext := 1.
+	building ifNotNil: [ rows := nil ]
 ]
 
 { #category : 'private - indexing' }
 SimdCSVReader >> goToEnd [
-	"No record is left"
+	"No record is left. The plan lets go of the configuration, but while a record is read (next does it after)"
 
+	self isReadingRecord ifFalse: [ self forgetPlan ].
+	keptDialect := nil.
+	readKeptAgain := false.
 	ended := true.
 	recordsDone := recordsDone + rowNext - 1.
 	rowCount := indexTo := 0.
@@ -1577,6 +1624,7 @@ SimdCSVReader >> hasRecord [
 	"Is there a record that is built, or an error in its place?"
 
 	[ rowNext > rowCount ] whileTrue: [
+		keptDialect ifNotNil: [ self indexAgain ].
 		pendingError ifNotNil: [ ^ true ].
 		slot <= indexTo
 			ifTrue: [ self buildRows ]
@@ -1593,6 +1641,7 @@ SimdCSVReader >> buildRows [
 	rowCount := 0.
 	rowNext := 1.
 	building := nil.
+	readKeptAgain := false.
 	self plan.
 	self prepareRows.
 	answer := SimdCSVBackend
@@ -1678,6 +1727,14 @@ SimdCSVReader >> plan [
 	plannedEmpty := dialect emptyFieldValue.
 	plannedInvalidBlock := invalidBlock.
 	planned := true
+]
+
+{ #category : 'private - building' }
+SimdCSVReader >> forgetPlan [
+	"No record is built any more: the plan lets go of what it holds of the configuration (the block of ifInvalid:, the empty value)"
+
+	planned := false.
+	plannedClass := plannedEmpty := plannedInvalidBlock := building := nil
 ]
 
 { #category : 'private - building' }

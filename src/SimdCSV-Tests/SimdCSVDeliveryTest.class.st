@@ -990,15 +990,21 @@ SimdCSVDeliveryTest >> testConfigurationChangedBeforeAnError [
 						 on: Warning
 						 do: [ :warning | warning resume ])
 				equals: (self numbered: count changedAt: k) ].
-		self partialReads do: [ :read |
-			| reader out |
-			"retried: the record of the error is read again, with the new configuration"
+		self partialReads withIndexDo: [ :read :which |
+			| reader out handled |
+			"retried: the record of the error is read again, with the new configuration. nextBatch catches an error after the first record of a batch and reads that record again as it began: this converter signals once, so the handler sees it only at the first record of a batch, and the record keeps the old configuration otherwise"
 			reader := make value: 1 value: ZeroDivide.
 			out := OrderedCollection new.
+			handled := false.
 			[ read value: reader value: out ]
 				on: ZeroDivide
-				do: [ :error | error retry ].
-			self assert: out asArray equals: (self numbered: count changedAt: k - 1).
+				do: [ :error |
+					handled := true.
+					error retry ].
+			which = 2 ifFalse: [ self assert: handled ].
+			self assert: out asArray equals: (self numbered: count changedAt: (handled
+						  ifTrue: [ k - 1 ]
+						  ifFalse: [ k ])).
 			"passed by skipFailedRecord in the handler: no record is answered twice, the one of the error never"
 			reader := make value: SmallInteger maxVal value: ZeroDivide.
 			out := OrderedCollection new.
@@ -1055,4 +1061,218 @@ SimdCSVDeliveryTest >> testConfigurationChangedInTheHandler [
 					reader ifInvalid: [ :text :record :field | text ].
 					error resume: 7 ].
 			self assert: out asArray equals: (expected collect: [ :each | each first = 'x' ifTrue: [ #( 7 ) ] ifFalse: [ each ] ]) ] ]
+]
+
+{ #category : 'tests' }
+SimdCSVDeliveryTest >> testDialectChangedInTheHandler [
+	"The handler of a conversion error fixes the dialect (separator:, dialect:, quote:) and retries: the record of the error is read again with it, none is lost, whatever the source and the size of the batches, by next, nextBatch and do:"
+
+	| cases |
+	cases := {
+		         {
+			         #( '1,10' '2;20' '3;30' ).
+			         [ :reader | reader separator: $; ] }.
+		         {
+			         #( '1,10' '2;20' '3;30' ).
+			         [ :reader | reader dialect: SimdCSVDialect semicolon ] }.
+		         {
+			         #( '1,10' '2,''20''' '3,''30''' ).
+			         [ :reader | reader quote: $' ] } }.
+	cases do: [ :case |
+		self batchSizes do: [ :size |
+			self partialReads do: [ :read |
+				"a new source for each read: a stream is read once"
+				self sourcesOf: (self lines: case first) do: [ :source :name |
+					| reader out errors |
+					reader := self reader: source.
+					reader batchBytes: size.
+					reader
+						addIntegerField;
+						addIntegerField.
+					out := OrderedCollection new.
+					errors := 0.
+					[ read value: reader value: out ]
+						on: SimdCSVConversionError
+						do: [ :error |
+							errors := errors + 1.
+							(case second) value: reader.
+							error retry ].
+					self assert: errors equals: 1.
+					self
+						assert: out asArray = #( #( 1 10 ) #( 2 20 ) #( 3 30 ) )
+						description: [ name , ' ' , size printString , ': ' , out asArray printString ].
+					self assert: reader recordNumber equals: 3 ] ] ] ]
+]
+
+{ #category : 'tests' }
+SimdCSVDeliveryTest >> testDialectChangedBeforeAnError [
+	"A converter changes the separator, then a field of the same record cannot be converted: the error tells the record, line and position of that record as it was read; once the error has left, the record is read again with the new separator, and no record is lost or answered twice, by next, nextBatch and do:"
+
+	#( 1 2 3 ) do: [ :k |
+		| lines position expected |
+		lines := (1 to: 4) collect: [ :i |
+			         i < k
+				         ifTrue: [ i printString , ',' , i printString , '0' ]
+				         ifFalse: [
+					         i = k
+						         ifTrue: [ i printString , ',x' ]
+						         ifFalse: [ i printString , ';' , i printString , '0' ] ] ].
+		position := ((lines first: k - 1) inject: 1 into: [ :sum :each | sum + each size + 1 ]) + 2.
+		expected := (1 to: 4) collect: [ :i |
+			            i = k
+				            ifTrue: [
+					            {
+						            (lines at: k).
+						            nil } ]
+				            ifFalse: [
+					            {
+						            i printString.
+						            (i * 10) } ] ].
+		self batchSizes do: [ :size |
+			self partialReads do: [ :read |
+				self sourcesOf: (self lines: lines) do: [ :source :name |
+					| reader out errors |
+					reader := self reader: source.
+					reader batchBytes: size.
+					reader
+						addFieldConverter: [ :field |
+							field = k printString ifTrue: [ reader separator: $; ].
+							field ];
+						addIntegerField.
+					out := OrderedCollection new.
+					errors := OrderedCollection new.
+					[ read value: reader value: out ]
+						on: SimdCSVConversionError
+						do: [ :error | errors add: error ].
+					self assert: errors size equals: 1.
+					self assert: errors first record equals: k.
+					self assert: errors first line equals: k.
+					self assert: errors first position equals: position.
+					read value: reader value: out.
+					self
+						assert: out asArray = expected
+						description: [ name , ' ' , size printString , ': ' , out asArray printString ].
+					self assert: reader recordNumber equals: 4 ] ] ] ]
+]
+
+{ #category : 'tests' }
+SimdCSVDeliveryTest >> testBatchSignalsTheErrorOfARecordThatChangedTheConfiguration [
+	"A converter of the second record sets ifInvalid:, then a field of that record cannot be converted: nextBatch signals the error as next does (the record keeps the configuration it began with), and once the error has left, the record is read again with the block"
+
+	self batchSizes do: [ :size |
+		self partialReads do: [ :read |
+			| reader out errors |
+			reader := self reader: (self lines: #( '1,10' '2,x' '3,30' )).
+			reader batchBytes: size.
+			reader
+				addFieldConverter: [ :field |
+					field = '2' ifTrue: [ reader ifInvalid: [ :text | -1 ] ].
+					field asNumber ];
+				addIntegerField.
+			out := OrderedCollection new.
+			errors := 0.
+			[ read value: reader value: out ]
+				on: SimdCSVConversionError
+				do: [ :error | errors := errors + 1 ].
+			self assert: errors equals: 1.
+			read value: reader value: out.
+			self assert: out asArray equals: #( #( 1 10 ) #( 2 -1 ) #( 3 30 ) ) ] ]
+]
+
+{ #category : 'tests' }
+SimdCSVDeliveryTest >> testRecordNumberWhenAConverterPasses [
+	"A converter that passes records (skip, a header) and changes the configuration: recordNumber counts what was read and passed, at the first record of a batch too"
+
+	#( 1 3 ) do: [ :k |
+		self batchSizes do: [ :size |
+			#( #skipThenAdd #addThenSkip ) do: [ :how |
+				| reader numbers changed |
+				changed := false.
+				reader := self reader: (self numberedLines: 6).
+				reader batchBytes: size.
+				reader
+					addFieldConverter: [ :field |
+						(changed not and: [ field = k printString ]) ifTrue: [
+								changed := true.
+								how == #skipThenAdd
+									ifTrue: [
+										reader
+											skip;
+											addField ]
+									ifFalse: [
+										reader
+											addField;
+											skip ] ].
+						field asNumber ];
+					addField.
+				numbers := OrderedCollection new.
+				[ reader next notNil ] whileTrue: [ numbers add: reader recordNumber ].
+				self
+					assert: numbers asArray = (1 to: 6) asArray
+					description: [ how , ' at ' , k printString , ', ' , size printString , ': ' , numbers asArray printString ] ] ] ].
+	"a header read by the converter of the record before it"
+	self batchSizes do: [ :size |
+		| reader numbers records |
+		reader := self reader: (self lines: #( '1,v1' 'h1,h2' '3,v3' '4,v4' )).
+		reader batchBytes: size.
+		reader
+			addFieldConverter: [ :field |
+				field = '1' ifTrue: [ reader readHeader ].
+				field ];
+			addField.
+		numbers := OrderedCollection new.
+		records := OrderedCollection new.
+		[ (reader next ifNotNil: [ :record | records add: record ]) notNil ] whileTrue: [ numbers add: reader recordNumber ].
+		self assert: reader header equals: #( 'h1' 'h2' ).
+		self assert: records asArray equals: #( #( '1' 'v1' ) #( '3' 'v3' ) #( '4' 'v4' ) ).
+		self assert: numbers asArray equals: #( 2 3 4 ) ]
+]
+
+{ #category : 'tests' }
+SimdCSVDeliveryTest >> testCloseLetsGoOfTheConfiguration [
+	"A closed reader keeps nothing of a block of ifInvalid: or an empty value that were set aside before close, also when a converter closes it (and when an error then leaves that record, once close is sent again)"
+
+	#( #outside #inConverter #escaped ) do: [ :where |
+		| reader empty block |
+		empty := Object new.
+		block := [ :text | empty ].
+		reader := self reader: (self lines: #( '1,,x' '2,,y' )).
+		reader
+			emptyFieldValue: empty;
+			ifInvalid: block;
+			addFieldConverter: [ :field |
+				(where ~~ #outside and: [ field = '2' ]) ifTrue: [
+						reader
+							ifInvalid: nil;
+							emptyFieldValue: nil;
+							close.
+						where == #escaped ifTrue: [ ZeroDivide signal ] ].
+				field ];
+			addField;
+			addIntegerField.
+		self assert: reader next equals: {
+				'1'.
+				empty.
+				empty }.
+		where == #outside
+			ifTrue: [
+				reader
+					ifInvalid: nil;
+					emptyFieldValue: nil;
+					close ]
+			ifFalse: [
+				where == #inConverter
+					ifTrue: [
+						"the record being read keeps its configuration"
+						self assert: reader next equals: {
+								'2'.
+								empty.
+								empty } ]
+					ifFalse: [
+						self should: [ reader next ] raise: ZeroDivide.
+						reader close ] ].
+		self assert: reader isClosed.
+		self assert: reader next isNil.
+		#( #plannedEmpty #plannedInvalidBlock ) do: [ :name |
+			self assert: (reader instVarNamed: name) isNil description: name ] ]
 ]
